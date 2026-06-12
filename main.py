@@ -1,13 +1,24 @@
+import argparse
 import asyncio
 import json
+import logging
 import subprocess
+import sys
 from datetime import datetime
+from typing import Optional
+
 from claude_agent_sdk import query, ClaudeAgentOptions, HookMatcher
 
 # 审计日志：记录每个 agent 的每一步操作
 audit_log = []
 
-# 这是一行注释。。。。
+# 配置日志
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger(__name__)
 
 async def audit_hook(input_data, tool_use_id, context):
     audit_log.append({
@@ -22,19 +33,55 @@ audit_hooks = {
     "PostToolUse": [HookMatcher(matcher=".*", hooks=[audit_hook])]
 }
 
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    """解析命令行参数"""
+    parser = argparse.ArgumentParser(
+        description="PR 质量守护流水线 — 代码审查、安全扫描、自动修复、测试报告",
+    )
+    parser.add_argument(
+        "--repo-path", default=".",
+        help="Git 仓库路径（默认: 当前目录）",
+    )
+    parser.add_argument(
+        "--base-branch",
+        help="对比的基准分支（默认: 自动检测远程默认分支）",
+    )
+    parser.add_argument(
+        "--skip-security", action="store_true",
+        help="跳过安全扫描阶段",
+    )
+    parser.add_argument(
+        "--skip-fix", action="store_true",
+        help="跳过自动修复阶段",
+    )
+    parser.add_argument(
+        "--verbose", "-v", action="store_true",
+        help="输出详细日志",
+    )
+    return parser.parse_args(argv)
+
+
 def get_pr_diff(repo_path: str = ".", base_branch: str | None = None) -> str:
     """获取 PR diff，自动检测默认分支，带容错处理"""
-    # 自动检测默认分支名
     if base_branch is None:
+        # 方案1：通过远程跟踪分支列表检测（离线，最可靠）
         result = subprocess.run(
-            ["git", "symbolic-ref", "refs/remotes/origin/HEAD"],
+            ["git", "branch", "-r"],
             cwd=repo_path, capture_output=True, text=True,
         )
-        if result.returncode == 0:
-            # 输出格式: refs/remotes/origin/main → 取最后一段
-            base_branch = result.stdout.strip().split("/")[-1]
-        else:
-            # 尝试 master，其次 main
+        remote_branches = result.stdout.strip()
+        if result.returncode == 0 and remote_branches:
+            for candidate in ["main", "master"]:
+                if f"origin/{candidate}" in remote_branches:
+                    base_branch = f"origin/{candidate}"
+                    break
+            else:
+                # 远程分支都不在候选列表，取第一个 origin/ 分支
+                first = [b.strip() for b in remote_branches.splitlines() if b.strip().startswith("origin/")]
+                if first:
+                    base_branch = first[0]
+        # 方案2：如果方案1无结果，尝试本地分支
+        if base_branch is None:
             for candidate in ["master", "main"]:
                 check = subprocess.run(
                     ["git", "rev-parse", candidate],
@@ -44,8 +91,12 @@ def get_pr_diff(repo_path: str = ".", base_branch: str | None = None) -> str:
                     base_branch = candidate
                     break
             else:
-                raise RuntimeError("无法检测默认分支，请手动指定 base_branch 参数")
+                raise RuntimeError(
+                    "无法检测默认分支，请手动指定 base_branch 参数\n"
+                    "用法: get_pr_diff(repo_path='.', base_branch='origin/main')"
+                )
 
+    # 使用三点语法对比：HEAD 自 base_branch 分叉以来的所有改动
     result = subprocess.run(
         ["git", "diff", f"{base_branch}...HEAD"],
         cwd=repo_path, capture_output=True, text=True,
@@ -155,17 +206,30 @@ async def run_test_and_report(fix_result: str) -> str:
             result_text = message.result
     return result_text
 
-async def run_pipeline():
+async def run_pipeline(
+    repo_path: str = ".",
+    base_branch: str | None = None,
+    skip_security: bool = False,
+    skip_fix: bool = False,
+) -> str:
     """完整的 PR 质量守护流水线"""
     print("🔍 阶段 1/4：代码审查...")
-    pr_diff = get_pr_diff()
+    pr_diff = get_pr_diff(repo_path=repo_path, base_branch=base_branch)
     review_result = await run_code_review(pr_diff)
 
-    print("🛡️ 阶段 2/4：安全扫描...")
-    security_result = await run_security_scan()
+    security_result = "跳过"
+    if not skip_security:
+        print("🛡️ 阶段 2/4：安全扫描...")
+        security_result = await run_security_scan()
+    else:
+        print("🛡️ 阶段 2/4：安全扫描（已跳过）")
 
-    print("🔧 阶段 3/4：自动修复...")
-    fix_result = await run_auto_fix(review_result, security_result)
+    fix_result = "跳过"
+    if not skip_fix:
+        print("🔧 阶段 3/4：自动修复...")
+        fix_result = await run_auto_fix(review_result, security_result)
+    else:
+        print("🔧 阶段 3/4：自动修复（已跳过）")
 
     print("✅ 阶段 4/4：测试验证 + 生成报告...")
     report = await run_test_and_report(fix_result)
@@ -177,4 +241,35 @@ async def run_pipeline():
     print(f"流水线完成，审计日志已保存（共 {len(audit_log)} 条操作记录）")
     return report
 
-asyncio.run(run_pipeline())
+
+def main(argv: Optional[list[str]] = None) -> None:
+    """入口函数：解析参数并运行流水线"""
+    args = parse_args(argv)
+
+    if args.verbose:
+        logger.setLevel(logging.DEBUG)
+        logger.debug("CLI 参数: %s", args)
+
+    logger.info("启动 PR 质量守护流水线")
+    logger.info("仓库路径: %s", args.repo_path)
+    logger.info("基准分支: %s", args.base_branch or "自动检测")
+
+    try:
+        report = asyncio.run(run_pipeline(
+            repo_path=args.repo_path,
+            base_branch=args.base_branch,
+            skip_security=args.skip_security,
+            skip_fix=args.skip_fix,
+        ))
+        print(f"\n{'='*50}")
+        print(report)
+    except RuntimeError as e:
+        logger.error("流水线异常: %s", e)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        logger.warning("用户中断流水线")
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
