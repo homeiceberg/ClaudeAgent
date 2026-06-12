@@ -7,7 +7,7 @@ from claude_agent_sdk import query, ClaudeAgentOptions, HookMatcher
 # 审计日志：记录每个 agent 的每一步操作
 audit_log = []
 
-# 这是一行注释
+# 这是一行注释。。。。
 
 async def audit_hook(input_data, tool_use_id, context):
     audit_log.append({
